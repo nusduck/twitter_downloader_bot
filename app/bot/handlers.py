@@ -248,7 +248,7 @@ async def reply_media(
 
         video_url = video["url"]
         
-        # vxtwitter uses 'size' dictionary for width/height
+        # FxTwitter media records use width/height for video dimensions.
         size_data = video.get("size", {})
         width = _safe_int(size_data.get("width"))
         height = _safe_int(size_data.get("height"))

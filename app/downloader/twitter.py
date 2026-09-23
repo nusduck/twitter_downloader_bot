@@ -1,6 +1,5 @@
 import httpx
 import re
-import html
 import logging
 from typing import List, Dict, Any, Optional
 
@@ -14,9 +13,7 @@ class TwitterDownloader:
         self.client = httpx.AsyncClient(
             timeout=30.0,
             follow_redirects=True,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
-            }
+            headers={"User-Agent": "twitter-downloader-bot/1.0"}
         )
         # Enhanced regex for twitter.com and x.com
         self.url_pattern = re.compile(
@@ -38,11 +35,43 @@ class TwitterDownloader:
             return f"#{match.group(1)}"
         return None
 
+    @staticmethod
+    def _normalize_media(media: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Convert FxTwitter media records to the bot's existing media shape."""
+        items = media.get("all")
+        if not isinstance(items, list):
+            items = list(media.get("photos") or []) + list(media.get("videos") or [])
+
+        normalized = []
+        for item in items:
+            if not isinstance(item, dict) or not item.get("url"):
+                continue
+
+            source_type = item.get("type")
+            if source_type == "photo":
+                item_type = "image"
+            elif source_type in ("video", "gif"):
+                item_type = source_type
+            else:
+                continue
+
+            result = {"type": item_type, "url": item["url"]}
+            if item.get("id") is not None:
+                result["id"] = item["id"]
+            if item.get("thumbnail_url"):
+                result["thumbnail_url"] = item["thumbnail_url"]
+
+            width = item.get("width")
+            height = item.get("height")
+            if width is not None or height is not None:
+                result["size"] = {"width": width, "height": height}
+            normalized.append(result)
+
+        return normalized
+
     async def get_tweet_media(self, tweet_id: str) -> List[Dict[str, Any]]:
-        """
-        Fetch tweet media information using vxtwitter API (JSON).
-        """
-        api_url = f"https://api.vxtwitter.com/Twitter/status/{tweet_id}"
+        """Fetch tweet media information using the FxTwitter status API."""
+        api_url = f"https://api.fxtwitter.com/status/{tweet_id}"
         
         try:
             logger.debug("Fetching tweet media tweet_id=%s", tweet_id)
@@ -50,10 +79,24 @@ class TwitterDownloader:
             response.raise_for_status()
             
             data = response.json()
-            if 'media_extended' in data:
-                logger.debug("Fetched tweet media tweet_id=%s media_count=%s", tweet_id, len(data["media_extended"]))
-                return data['media_extended']
-            
+            if data.get("code") in (401, 404):
+                logger.info("Tweet not found or private tweet_id=%s", tweet_id)
+                raise TwitterAPIError("Tweet not found or is private.")
+            if data.get("code") != 200:
+                raise TwitterAPIError(
+                    f"API Error: {data.get('message') or 'unexpected response'}"
+                )
+
+            tweet = data.get("tweet") or {}
+            media = self._normalize_media(tweet.get("media") or {})
+            if media:
+                logger.debug(
+                    "Fetched tweet media tweet_id=%s media_count=%s",
+                    tweet_id,
+                    len(media),
+                )
+                return media
+
             logger.debug("Tweet API response has no media tweet_id=%s", tweet_id)
             return []
             
@@ -62,11 +105,6 @@ class TwitterDownloader:
             if e.response.status_code == 404:
                 logger.info("Tweet not found or private tweet_id=%s", tweet_id)
                 raise TwitterAPIError("Tweet not found or is private.")
-            
-            content = e.response.text
-            match = re.search(r'<meta content="(.*?)" property="og:description" />', content)
-            if match:
-                raise TwitterAPIError(f"API Error: {html.unescape(match.group(1))}")
             
             raise TwitterAPIError(f"HTTP Error {e.response.status_code}")
         except Exception as e:
