@@ -2,6 +2,7 @@ import logging
 import html
 import traceback
 import os
+import tempfile
 import re
 import time
 import httpx
@@ -186,6 +187,35 @@ async def process_tweet_text(
                 pass
     return processed
 
+def _is_url_fetch_failure(exc: BadRequest) -> bool:
+    return any(reason in str(exc).lower() for reason in (
+        'webpage_curl_failed', 'failed to get http url content',
+        'wrong file identifier/http url specified',
+    ))
+
+
+async def _download_cdn_media(client, url, destination, limit):
+    """Bound every downloaded byte; never follow even same-CDN redirects."""
+    parts = urlsplit(url)
+    if (parts.scheme != 'https' or parts.hostname not in ('video.twimg.com', 'pbs.twimg.com')
+            or parts.username is not None or parts.password is not None
+            or parts.port not in (None, 443)):
+        raise ValueError('Unsafe media URL')
+    async with client.stream('GET', url) as response:
+        if 300 <= response.status_code < 400:
+            raise ValueError('Media redirects are not allowed')
+        response.raise_for_status()
+        length = response.headers.get('content-length')
+        if length and int(length) > limit:
+            raise ValueError('Media exceeds upload limit')
+        total = 0
+        async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+            total += len(chunk)
+            if total > limit:
+                raise ValueError('Media exceeds upload limit')
+            destination.write(chunk)
+
+
 async def reply_media(
     target,
     bot_data: Dict[str, Any],
@@ -263,9 +293,19 @@ async def reply_media(
             logger.info("Photos sent by local upload count=%s", len(photos))
         stats['media_downloaded'] += len(photos)
 
-    # Handle GIFs
+    # Handle GIFs: only definite URL-fetch rejection is safe to retry.
     for gif in gifs:
-        await target.reply_animation(animation=gif['url'], caption=caption)
+        try:
+            await target.reply_animation(animation=gif['url'], caption=caption)
+        except BadRequest as exc:
+            if not _is_url_fetch_failure(exc):
+                raise
+            animation = BytesIO()
+            async with httpx.AsyncClient(follow_redirects=False, timeout=120.0) as client:
+                await _download_cdn_media(client, gif['url'], animation, 50 * 1024 * 1024)
+            animation.seek(0)
+            animation.name = 'animation.mp4'
+            await target.reply_animation(animation=animation, caption=caption)
         stats['media_downloaded'] += 1
 
     # Handle Videos
@@ -327,11 +367,10 @@ async def reply_media(
             stats["media_downloaded"] += 1
             logger.info("Video sent by URL width=%s height=%s", width, height)
             continue
-        except Exception as e:
-            logger.warning(
-                "Telegram rejected video URL, falling back to local upload error=%s",
-                e,
-            )
+        except BadRequest as exc:
+            if not _is_url_fetch_failure(exc):
+                raise
+            logger.warning("Telegram rejected video URL; attempting bounded local upload")
 
         status_msg = None
         try:
@@ -339,120 +378,59 @@ async def reply_media(
                 "Telegram API rejected the URL. Downloading locally to re-upload (this might take a while)..."
             )
         except Exception:
-            # Non-fatal: we can still try the fallback
             pass
 
-        os.makedirs("data", exist_ok=True)
-        base_id = video.get("id_str") or video.get("id") or temp_id
-        base_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(base_id))
-        temp_video_file = os.path.join("data", f"temp_video_{base_id}.mp4")
-        temp_thumb_file = os.path.join("data", f"temp_thumb_{base_id}.jpg") if thumbnail_url else None
-        
+        # A distinct directory per send prevents concurrent requests sharing files.
+        # Respect TMPDIR where configured; use a bounded disk stream, not memory.
         upload_success = False
         try:
-            timeout = httpx.Timeout(1200.0)
-            async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
-                # Download video
-                async with client.stream("GET", video_url) as response:
-                    response.raise_for_status()
-                    with open(temp_video_file, "wb") as f:
-                        async for chunk in response.aiter_bytes():
-                            f.write(chunk)
+            with tempfile.TemporaryDirectory(prefix="twitter-video-") as directory:
+                temp_video_file = os.path.join(directory, "video.mp4")
+                temp_thumb_file = os.path.join(directory, "thumbnail.jpg") if thumbnail_url else None
+                limit = 2 * 1024 ** 3 if config.BOT_API_BASE_URL else 50 * 1024 * 1024
+                async with httpx.AsyncClient(follow_redirects=False, timeout=1200.0) as client:
+                    with open(temp_video_file, "wb") as destination:
+                        await _download_cdn_media(client, video_url, destination, limit)
+                    if temp_thumb_file:
+                        try:
+                            with open(temp_thumb_file, "wb") as destination:
+                                await _download_cdn_media(client, thumbnail_url, destination, 200 * 1024)
+                        except Exception:
+                            logger.warning("Thumbnail unavailable; sending video without thumbnail")
+                            temp_thumb_file = None
 
-                # Download thumbnail (Telegram doesn't accept thumb as URL for upload)
-                if thumbnail_url and temp_thumb_file:
-                    try:
-                        r = await client.get(thumbnail_url)
-                        r.raise_for_status()
-                        with open(temp_thumb_file, "wb") as tf:
-                            tf.write(r.content)
-                    except Exception:
-                        logger.warning(
-                            "Thumbnail download failed, sending video without thumbnail",
-                            exc_info=True,
-                        )
-                        temp_thumb_file = None
-
-            # Send via local upload with preserved metadata
-            if temp_thumb_file and os.path.exists(temp_thumb_file):
-                with open(temp_video_file, "rb") as video_fp, open(temp_thumb_file, "rb") as thumb_fp:
-                    try:
-                        await target.reply_video(
-                            video=video_fp,
-                            caption=caption,
-                            supports_streaming=True,
-                            width=width,
-                            height=height,
-                            thumbnail=thumb_fp,
-                        )
-                        upload_success = True
-                    except BadRequest as e:
-                        # Telegram is picky about thumb (format/size/dimensions). If thumb fails,
-                        # retry without thumb rather than failing the whole send.
-                        logger.warning("Telegram rejected thumbnail, retrying without it error=%s", e)
-                        video_fp.seek(0)
-                        await target.reply_video(
-                            video=video_fp,
-                            caption=caption,
-                            supports_streaming=True,
-                            width=width,
-                            height=height,
-                        )
-                        upload_success = True
-            else:
+                kwargs = dict(caption=caption, supports_streaming=True, width=width, height=height)
                 with open(temp_video_file, "rb") as video_fp:
-                    await target.reply_video(
-                        video=video_fp,
-                        caption=caption,
-                        supports_streaming=True,
-                        width=width,
-                        height=height,
-                    )
-                    upload_success = True
-
-            if upload_success:
+                    if temp_thumb_file:
+                        with open(temp_thumb_file, "rb") as thumb_fp:
+                            try:
+                                await target.reply_video(video=video_fp, thumbnail=thumb_fp, **kwargs)
+                            except BadRequest:
+                                video_fp.seek(0)
+                                await target.reply_video(video=video_fp, **kwargs)
+                    else:
+                        await target.reply_video(video=video_fp, **kwargs)
+                upload_success = True
                 stats["media_downloaded"] += 1
+        except Exception:
+            if not upload_success:
                 if status_msg is not None:
                     try:
-                        await status_msg.delete()
-                    except Exception as e:
-                        logger.warning("Failed to delete upload status message error=%s", e)
-                        try:
-                            await status_msg.edit_text("✅ Video sent successfully!")
-                        except Exception:
-                            pass
-
-        except Exception as e:
-            # Check if this is a timeout during what was likely a successful upload
-            is_timeout = "timeout" in str(e).lower()
-            
-            if upload_success or is_timeout:
-                if is_timeout:
-                    logger.warning("Video upload timed out after send attempt error=%s", e)
-                    if status_msg is not None:
-                        try:
-                            await status_msg.edit_text("⏳ Upload timed out, but the video may still appear shortly...")
-                        except Exception:
-                            pass
-                else:
-                    logger.warning("Video upload completed but cleanup failed error=%s", e)
-            else:
-                logger.exception("Local video upload failed")
-                if status_msg is not None:
-                    try:
-                        await status_msg.edit_text(f"❌ Failed to send video. Direct link: {video_url}")
+                        await status_msg.edit_text("❌ Failed to send video. Delivery was not confirmed.")
                     except Exception:
                         pass
-        finally:
-            # Clean up temp files
-            for p in (temp_video_file, temp_thumb_file):
-                if not p:
-                    continue
+                raise
+            # Filesystem cleanup cannot undo a confirmed upload.
+            logger.warning("Video sent but temporary-directory cleanup failed")
+
+        if status_msg is not None:
+            try:
+                await status_msg.delete()
+            except Exception:
                 try:
-                    if os.path.exists(p):
-                        os.remove(p)
+                    await status_msg.edit_text("✅ Video sent successfully!")
                 except Exception:
-                    logger.warning("Failed to remove temp file path=%s", p, exc_info=True)
+                    pass
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Log the error and send a telegram message to notify the developer."""
