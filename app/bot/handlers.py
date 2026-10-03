@@ -6,6 +6,7 @@ import re
 import time
 import httpx
 from io import BytesIO
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import List, Dict, Any, Optional, Tuple
 
 from telegram import (
@@ -209,17 +210,57 @@ async def reply_media(
     if photos:
         media_group = []
         for i, photo in enumerate(photos):
-            # Try to get original size
-            photo_url = photo['url']
-            if 'format=' not in photo_url:
-                if '?' in photo_url:
-                    photo_url += "&name=orig"
-                else:
-                    photo_url += "?name=orig"
-            
+            # FxTwitter may already supply name=orig. Keep exactly one size
+            # parameter, preserving format and other query parameters.
+            parts = urlsplit(photo['url'])
+            query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != 'name']
+            query.append(('name', 'orig'))
+            photo_url = urlunsplit(parts._replace(query=urlencode(query)))
             media_group.append(InputMediaPhoto(media=photo_url, caption=caption if i == 0 else ""))
-        
-        await target.reply_media_group(media=media_group)
+
+        try:
+            await target.reply_media_group(media=media_group)
+            logger.info("Photos sent by URL count=%s", len(photos))
+        except BadRequest as e:
+            # Retry only definite remote-fetch failures, not ambiguous timeouts
+            # or unrelated errors (which could duplicate a successful album).
+            error = str(e).lower()
+            if not any(reason in error for reason in (
+                'webpage_curl_failed', 'failed to get http url content',
+                'wrong file identifier/http url specified',
+            )):
+                raise
+            logger.warning("Telegram rejected photo URL, falling back to local upload error=%s", e)
+            uploaded_group = []
+            max_photo_bytes = 10 * 1024 * 1024
+            async with httpx.AsyncClient(follow_redirects=False, timeout=120.0) as client:
+                for i, item in enumerate(media_group):
+                    # Only the exact image CDN is trusted; never follow redirects
+                    # even when their destination appears to be on the same CDN.
+                    parts = urlsplit(item.media)
+                    if (parts.scheme != 'https' or parts.hostname != 'pbs.twimg.com'
+                            or parts.username is not None or parts.password is not None
+                            or parts.port not in (None, 443)):
+                        raise ValueError('Unsafe photo URL')
+                    async with client.stream('GET', item.media) as response:
+                        if 300 <= response.status_code < 400:
+                            raise ValueError('Photo redirects are not allowed')
+                        response.raise_for_status()
+                        length = response.headers.get('content-length')
+                        if length and int(length) > max_photo_bytes:
+                            raise ValueError('Photo exceeds Telegram 10 MB upload limit')
+                        content = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            if len(content) + len(chunk) > max_photo_bytes:
+                                raise ValueError('Photo exceeds Telegram 10 MB upload limit')
+                            content.extend(chunk)
+                    photo_file = BytesIO(content)
+                    photo_file.name = f'photo_{i}.jpg'
+                    uploaded_group.append(InputMediaPhoto(
+                        media=photo_file, caption=item.caption,
+                    ))
+            await target.reply_media_group(media=uploaded_group)
+            logger.info("Photos sent by local upload count=%s", len(photos))
         stats['media_downloaded'] += len(photos)
 
     # Handle GIFs
