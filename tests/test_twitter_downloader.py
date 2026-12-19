@@ -90,6 +90,7 @@ class TwitterDownloaderFxTwitterTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(TwitterAPIError, "not found or is private"):
             await self.downloader.get_tweet_media("123456")
+        self.assertEqual(self.mock_get.await_count, 2)
 
 
 class SourceFallbackTests(unittest.IsolatedAsyncioTestCase):
@@ -168,14 +169,23 @@ class SourceFallbackTests(unittest.IsolatedAsyncioTestCase):
                         dict(type='video', url='https://video.twimg.com/a', **fields),
                     ]}))
 
-    async def test_permanent_errors_do_not_fallback(self):
-        for status, payload in ((404, {}), (401, {}), (403, {}),
-                                (200, {'code': 404}), (200, {'code': 401}),
-                                (200, {'code': 403})):
-            with self.subTest(status=status, payload=payload):
-                with self.assertRaises(TwitterAPIError):
-                    await self.run_source((status, payload))
-                self.assertEqual(len(self.urls), 1)
+    async def test_fx_missing_or_private_falls_back_to_vx(self):
+        vx = {'id_str': '123', 'media_extended': [
+            {'type': 'image', 'url': 'https://pbs.twimg.com/media/a.jpg'},
+        ]}
+        for first in ((404, {}), (401, {}), (403, {}),
+                      (200, {'code': 404}), (200, {'code': 401}),
+                      (200, {'code': 403})):
+            with self.subTest(first=first):
+                media, urls = await self.run_source(first, (200, vx))
+                self.assertEqual(urls, ['https://api.fxtwitter.com/status/123',
+                                        'https://api.vxtwitter.com/Twitter/status/123'])
+                self.assertEqual(media, [{'type': 'image', 'url': 'https://pbs.twimg.com/media/a.jpg'}])
+
+    async def test_both_sources_missing_reports_not_found(self):
+        with self.assertRaisesRegex(TwitterAPIError, r'FxTwitter.*not found or is private.*VxTwitter.*not found or is private'):
+            await self.run_source((404, {}), (404, {}))
+        self.assertEqual(len(self.urls), 2)
 
     async def test_legal_no_media_does_not_fallback(self):
         media, urls = await self.run_source((200, {'code': 200, 'tweet': {'media': None}}))

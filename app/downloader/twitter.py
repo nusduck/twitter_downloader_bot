@@ -147,6 +147,13 @@ class TwitterDownloader:
                     normalized.append(result)
                 return normalized
             except TwitterAPIError as exc:
+                # FxTwitter can report a public tweet as missing (for example,
+                # when its upstream filters the tweet). Treat that as a source
+                # failure and let VxTwitter make the final determination.
+                if source == 'FxTwitter':
+                    failures.append(str(exc))
+                    logger.warning('Tweet source failed source=%s reason=%s', source, exc)
+                    continue
                 if failures:
                     raise TwitterAPIError('; '.join(failures + [str(exc)])) from exc
                 raise
